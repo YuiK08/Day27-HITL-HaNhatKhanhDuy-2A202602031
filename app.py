@@ -5,6 +5,7 @@ Chạy:  streamlit run app.py
 
 from __future__ import annotations
 
+import os
 import uuid
 
 import pandas as pd
@@ -59,9 +60,19 @@ with st.sidebar:
         f"Thu nhập đã xác minh: {'có' if cust['income_verified'] else 'CHƯA'}"
     )
 
+    has_key = bool(os.getenv("OPENAI_API_KEY"))
+    use_llm = st.toggle(
+        "Dùng LLM thật (OpenAI)",
+        value=False,
+        disabled=not has_key,
+        help="Bật: gọi OpenAI với structured output. Tắt: mock agent rule-based, chạy offline."
+        if has_key
+        else "Chưa có OPENAI_API_KEY trong .env — đang dùng mock agent.",
+    )
+
     if st.button("▶️ Chạy agent đánh giá", type="primary", use_container_width=True):
         st.session_state.thread_id = f"{customer_id}-{uuid.uuid4().hex[:8]}"
-        start_evaluation(graph, customer_id, st.session_state.thread_id)
+        start_evaluation(graph, customer_id, st.session_state.thread_id, use_llm=use_llm)
         st.rerun()
 
     st.divider()
@@ -89,7 +100,10 @@ config = make_config(thread_id)
 snapshot = get_snapshot(graph, config)
 values = snapshot["values"]
 
-st.caption(f"Thread ID: `{thread_id}`  ·  Next node: `{snapshot['next'] or 'END'}`")
+st.caption(
+    f"Thread ID: `{thread_id}`  ·  Next node: `{snapshot['next'] or 'END'}`"
+    f"  ·  Agent: `{values.get('agent_source', '-')}`"
+)
 
 # ---------------------------------------------------------------------------
 # Action card
@@ -193,7 +207,16 @@ if not entries:
     st.caption("Chưa có bản ghi audit nào.")
 else:
     df = pd.DataFrame(entries)[
-        ["timestamp", "customer_id", "agent_id", "action", "confidence", "reviewer_id", "decision", "executed"]
+        [
+            "timestamp",
+            "customer_id",
+            "agent_source",
+            "action",
+            "confidence",
+            "reviewer_id",
+            "decision",
+            "executed",
+        ]
     ]
     st.dataframe(df.iloc[::-1], use_container_width=True, hide_index=True)
     with st.expander("Xem JSON đầy đủ"):

@@ -43,7 +43,32 @@ pip install -r requirements.txt
 ```
 
 Yêu cầu Python 3.10+ (đã test trên Python 3.12, langgraph 1.2.11, streamlit 1.40).
-Workflow dùng **mock agent rule-based** nên **không cần API key** để chạy.
+
+### Chế độ agent: mock (mặc định) hoặc LLM thật
+
+| | Mock agent | LLM thật (OpenAI) |
+|---|---|---|
+| Cần API key | Không | Có |
+| Tính chất | Rule-based, deterministic, chạy offline | `gpt-4o-mini` + `with_structured_output(AgentProposal)` |
+| Dùng khi | Chấm bài / chạy test / demo đủ cả 3 nhánh routing | Muốn thấy agent reasoning thật |
+
+**Mặc định là mock** vì nó deterministic và demo được đủ cả ba nhánh (auto-execute,
+escalation, hard rule). Khi bật LLM, `gpt-4o-mini` thường trả confidence ~0.80 cho mọi
+khách hàng nên **mọi case đều rơi vào human review** — đúng về mặt an toàn nhưng nhánh
+auto-execute sẽ không xuất hiện để quan sát.
+
+Bật LLM thật:
+
+```bash
+cp .env.example .env        # rồi điền OPENAI_API_KEY thật vào .env
+```
+
+`.env` đã nằm trong `.gitignore` nên **không bao giờ được commit**. Sau đó bật toggle
+**"Dùng LLM thật (OpenAI)"** ở sidebar Streamlit, hoặc đặt `HITL_USE_LLM=1` khi chạy CLI.
+
+Nếu không có key, gọi LLM lỗi mạng, hoặc hết quota → workflow **tự động fallback về mock
+agent**, không bao giờ sập. Nguồn agent của từng lần chạy được ghi vào state và audit log
+ở field `agent_source` (`llm:gpt-4o-mini` hoặc `mock`).
 
 ## 2. Chạy
 
@@ -75,8 +100,9 @@ Kết quả hiện tại: **PASSED: 35 · FAILED: 0** (audit của test ghi riê
 
 | File | Nội dung |
 |---|---|
-| `graph.py` | `GraphState`, `evaluate_customer`, `route_action`, `execute_low_risk_action`, `execute_high_risk_action`, `MemorySaver`, `interrupt_before`, mock customer DB |
-| `models.py` | `AuditEntry` (Pydantic) + đọc/ghi audit trail append-only |
+| `graph.py` | `GraphState`, `evaluate_customer` (LLM + mock), `route_action`, `execute_low_risk_action`, `execute_high_risk_action`, `MemorySaver`, `interrupt_before`, mock customer DB |
+| `models.py` | `AuditEntry` + `AgentProposal` (Pydantic) + đọc/ghi audit trail append-only |
+| `.env.example` | Mẫu biến môi trường (không chứa key thật) |
 | `app.py` | Streamlit approval interface (Approve / Reject / Edit) |
 | `test_workflow.py` | Test toàn bộ luồng HITL theo checklist của Lab |
 | `audit_log.json` | Audit trail (append-only) |

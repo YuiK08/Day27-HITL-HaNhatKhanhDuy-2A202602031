@@ -9,11 +9,26 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 AUDIT_LOG_PATH = Path(__file__).resolve().parent / "audit_log.json"
+
+
+class AgentProposal(BaseModel):
+    """Structured output mà agent (LLM hoặc mock) bắt buộc phải trả về.
+
+    Dùng làm schema cho `with_structured_output()` nên LLM không thể trả về free-text
+    hay một action nằm ngoài danh sách cho phép.
+    """
+
+    proposed_action: Literal["send_email", "increase_credit_limit", "no_action"]
+    confidence_score: float = Field(ge=0.0, le=1.0)
+    reasoning: str
+    action_amount: Optional[float] = Field(
+        default=None, description="Số tiền tăng hạn mức (VND), chỉ dùng cho increase_credit_limit"
+    )
 
 
 class AuditEntry(BaseModel):
@@ -29,6 +44,7 @@ class AuditEntry(BaseModel):
 
     # Field mở rộng (optional) giúp audit trail truy vết được đầy đủ ngữ cảnh
     customer_id: Optional[str] = None
+    agent_source: Optional[str] = None  # "llm:<model>" hoặc "mock"
     reasoning: Optional[str] = None
     original_action: Optional[str] = None
     action_amount: Optional[float] = None

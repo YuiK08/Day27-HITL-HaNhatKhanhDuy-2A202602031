@@ -10,12 +10,16 @@ Graph được compile với MemorySaver() nên state không bị mất trong l�
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, Optional, TypedDict
 
+from dotenv import load_dotenv
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
-from models import AuditEntry, append_audit_entry
+from models import AgentProposal, AuditEntry, append_audit_entry
+
+load_dotenv()  # đọc OPENAI_API_KEY từ .env (file này KHÔNG được commit)
 
 # ---------------------------------------------------------------------------
 # Policy configuration
@@ -31,6 +35,9 @@ HARD_RULE_ACTIONS = {"increase_credit_limit", "waive_fee", "close_account"}
 
 #: Các action được coi là low-risk (chỉ auto-execute khi confidence đủ cao).
 LOW_RISK_ACTIONS = {"send_email", "no_action"}
+
+#: Model dùng cho agent thật. Nếu không có OPENAI_API_KEY -> tự fallback sang mock.
+LLM_MODEL = os.getenv("HITL_LLM_MODEL", "gpt-4o-mini")
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +55,8 @@ class GraphState(TypedDict, total=False):
 
     # Field hỗ trợ cho execution / audit / chức năng Edit
     customer_data: Dict[str, Any]
+    use_llm: bool  # True -> gọi OpenAI thật; False -> mock agent deterministic
+    agent_source: str  # "llm:<model>" hoặc "mock"
     action_amount: Optional[float]
     original_action: Optional[str]
     original_amount: Optional[float]
@@ -126,16 +135,51 @@ def calibrate_confidence(raw_confidence: float, customer: Dict[str, Any]) -> flo
     return round(max(0.0, min(1.0, confidence)), 2)
 
 
-def evaluate_customer(state: GraphState) -> Dict[str, Any]:
-    """Mock agent: đọc TOI + churn probability, đề xuất action kèm confidence.
+SYSTEM_PROMPT = """Bạn là churn-risk agent của một ngân hàng bán lẻ.
+Đọc hồ sơ khách hàng và đề xuất ĐÚNG MỘT hành động giữ chân khách:
+- "send_email": gửi email chăm sóc / ưu đãi phí (low-risk, có thể hoàn tác)
+- "increase_credit_limit": tăng hạn mức tín dụng (high-risk, ảnh hưởng tài chính)
+- "no_action": không cần làm gì
 
-    Đây là chỗ để thay bằng một LLM call thật (structured output gồm
-    proposed_action / confidence_score / reasoning). Ở Lab này dùng rule-based mock
-    để kết quả deterministic và test được.
+Quy tắc:
+- confidence_score trong [0.0, 1.0], phản ánh mức chắc chắn THỰC SỰ. Nếu thu nhập chưa
+  được xác minh hoặc dữ liệu đã cũ thì phải hạ điểm xuống, đừng tự tin quá mức.
+- Chỉ điền action_amount khi đề xuất increase_credit_limit (đơn vị VND).
+- reasoning viết bằng tiếng Việt, ngắn gọn, nêu rõ căn cứ từ số liệu.
+- Bạn KHÔNG có quyền phê duyệt. Đề xuất của bạn sẽ đi qua policy engine và có thể bị
+  bắt buộc chuyển cho con người duyệt, bất kể bạn tự tin đến đâu."""
+
+
+def _llm_propose(customer_id: str, customer: Dict[str, Any]) -> Optional[AgentProposal]:
+    """Gọi LLM thật với structured output. Trả None nếu không có key hoặc lỗi mạng.
+
+    Không bao giờ để lỗi LLM làm sập workflow - luôn fallback sang mock agent.
     """
-    customer_id = state["customer_id"]
-    customer = CUSTOMER_DB.get(customer_id, CUSTOMER_DB["CUST002"])
+    if not os.getenv("OPENAI_API_KEY"):
+        return None
+    try:
+        from langchain_openai import ChatOpenAI
 
+        llm = ChatOpenAI(model=LLM_MODEL, temperature=0).with_structured_output(AgentProposal)
+        profile = (
+            f"customer_id: {customer_id}\n"
+            f"Tổng thu nhập hoạt động 12 tháng (TOI): {customer['total_operating_income']:,.0f} VND\n"
+            f"Xác suất rời bỏ (churn probability): {customer['churn_probability']:.2f}\n"
+            f"Thời gian gắn bó: {customer['tenure_months']} tháng\n"
+            f"Hạn mức tín dụng hiện tại: {customer['current_credit_limit']:,.0f} VND\n"
+            f"Thu nhập đã được xác minh: {'có' if customer['income_verified'] else 'CHƯA'}\n"
+            f"Dữ liệu cập nhật cách đây: {customer['data_age_days']} ngày"
+        )
+        return llm.invoke(
+            [("system", SYSTEM_PROMPT), ("human", f"Hồ sơ khách hàng:\n{profile}")]
+        )
+    except Exception as exc:  # noqa: BLE001 - mọi lỗi LLM đều fallback về mock
+        print(f"[agent] LLM lỗi ({exc.__class__.__name__}: {exc}) -> dùng mock agent")
+        return None
+
+
+def _mock_propose(customer: Dict[str, Any]) -> AgentProposal:
+    """Mock agent rule-based: deterministic, chạy offline, không cần API key."""
     churn = customer["churn_probability"]
     toi = customer["total_operating_income"]
 
@@ -170,6 +214,32 @@ def evaluate_customer(state: GraphState) -> Dict[str, Any]:
         raw_confidence = 0.90
         reasoning = f"Churn probability {churn:.2f} thấp. Chỉ cần email chăm sóc định kỳ."
 
+    return AgentProposal(
+        proposed_action=proposed_action,
+        confidence_score=raw_confidence,
+        reasoning=reasoning,
+        action_amount=action_amount,
+    )
+
+
+def evaluate_customer(state: GraphState) -> Dict[str, Any]:
+    """Agent node: đọc TOI + churn probability, đề xuất action kèm confidence.
+
+    Ưu tiên LLM thật (khi có OPENAI_API_KEY trong .env), tự fallback sang mock agent
+    rule-based để Lab vẫn chạy được offline và test deterministic.
+    """
+    customer_id = state["customer_id"]
+    customer = CUSTOMER_DB.get(customer_id, CUSTOMER_DB["CUST002"])
+
+    use_llm = state.get("use_llm", os.getenv("HITL_USE_LLM") == "1")
+    proposal = _llm_propose(customer_id, customer) if use_llm else None
+    agent_source = f"llm:{LLM_MODEL}" if proposal else "mock"
+    if proposal is None:
+        proposal = _mock_propose(customer)
+
+    raw_confidence = proposal.confidence_score
+    reasoning = proposal.reasoning
+
     confidence_score = calibrate_confidence(raw_confidence, customer)
     if confidence_score != raw_confidence:
         reasoning += (
@@ -179,10 +249,11 @@ def evaluate_customer(state: GraphState) -> Dict[str, Any]:
 
     return {
         "customer_data": customer,
-        "proposed_action": proposed_action,
-        "action_amount": action_amount,
-        "original_action": proposed_action,
-        "original_amount": action_amount,
+        "agent_source": agent_source,
+        "proposed_action": proposal.proposed_action,
+        "action_amount": proposal.action_amount,
+        "original_action": proposal.proposed_action,
+        "original_amount": proposal.action_amount,
         "raw_confidence": raw_confidence,
         "confidence_score": confidence_score,
         "reasoning": reasoning,
@@ -233,6 +304,7 @@ def _log(
         reviewer_id=reviewer_id,
         decision=decision,
         customer_id=state.get("customer_id"),
+        agent_source=state.get("agent_source"),
         reasoning=state.get("reasoning"),
         original_action=state.get("original_action"),
         action_amount=state.get("action_amount"),
@@ -338,10 +410,12 @@ def get_snapshot(graph, config: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def start_evaluation(graph, customer_id: str, thread_id: str) -> Dict[str, Any]:
+def start_evaluation(
+    graph, customer_id: str, thread_id: str, use_llm: bool = False
+) -> Dict[str, Any]:
     """Chạy graph tới khi hoàn tất (low-risk) hoặc dừng ở interrupt (high-risk)."""
     config = make_config(thread_id)
-    graph.invoke({"customer_id": customer_id}, config)
+    graph.invoke({"customer_id": customer_id, "use_llm": use_llm}, config)
     return get_snapshot(graph, config)
 
 

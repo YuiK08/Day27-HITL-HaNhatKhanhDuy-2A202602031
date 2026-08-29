@@ -11,3 +11,6 @@ audit_log_test.json
 .idea/
 .vscode/
 .DS_Store
+
+# giu lai file mau, chi chan .env that
+!.env.example
