@@ -61,9 +61,7 @@ with st.sidebar:
 
     if st.button("▶️ Chạy agent đánh giá", type="primary", use_container_width=True):
         st.session_state.thread_id = f"{customer_id}-{uuid.uuid4().hex[:8]}"
-        st.session_state.snapshot = start_evaluation(
-            graph, customer_id, st.session_state.thread_id
-        )
+        start_evaluation(graph, customer_id, st.session_state.thread_id)
         st.rerun()
 
     st.divider()
@@ -140,14 +138,10 @@ if snapshot["is_pending"]:
 
     a, b = st.columns(2)
     if a.button("✅ Approve", type="primary", use_container_width=True):
-        st.session_state.snapshot = submit_human_decision(
-            graph, config, "approve", reviewer_id
-        )
+        submit_human_decision(graph, config, "approve", reviewer_id)
         st.rerun()
     if b.button("❌ Reject", use_container_width=True):
-        st.session_state.snapshot = submit_human_decision(
-            graph, config, "reject", reviewer_id
-        )
+        submit_human_decision(graph, config, "reject", reviewer_id)
         st.rerun()
 
     with st.expander("✏️ Edit — sửa đề xuất trước khi thực thi"):
@@ -166,7 +160,7 @@ if snapshot["is_pending"]:
             format="%.0f",
         )
         if st.button("💾 Lưu chỉnh sửa & Thực thi", use_container_width=True):
-            st.session_state.snapshot = submit_human_decision(
+            submit_human_decision(
                 graph,
                 config,
                 "edit",
