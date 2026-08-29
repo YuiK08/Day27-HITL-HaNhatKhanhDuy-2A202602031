@@ -1,7 +1,7 @@
-"""LangGraph workflow đánh giá churn risk với Human-in-the-Loop.
+"""LangGraph workflow xét duyệt hoàn tiền E-commerce với Human-in-the-Loop.
 
 Luồng:
-    customer data -> evaluate_customer -> route_action (hard rule + confidence)
+    ticket data -> evaluate_customer -> route_action (hard rule + confidence)
         -> execute_low_risk_action  (auto execute)
         -> execute_high_risk_action (INTERRUPT BEFORE -> human review -> resume)
 
@@ -25,16 +25,16 @@ load_dotenv()  # đọc OPENAI_API_KEY từ .env (file này KHÔNG được comm
 # Policy configuration
 # ---------------------------------------------------------------------------
 
-AGENT_ID = "churn-risk-agent"
+AGENT_ID = "refund-approval-agent"
 
 #: Ngưỡng confidence để được phép auto-execute.
 CONFIDENCE_THRESHOLD = 0.85
 
 #: Hard policy rule: các action này LUÔN phải qua human review, bất kể confidence.
-HARD_RULE_ACTIONS = {"increase_credit_limit", "waive_fee", "close_account"}
+HARD_RULE_ACTIONS = {"manual_review"}
 
 #: Các action được coi là low-risk (chỉ auto-execute khi confidence đủ cao).
-LOW_RISK_ACTIONS = {"send_email", "no_action"}
+LOW_RISK_ACTIONS = {"auto_refund", "reject_refund"}
 
 #: Model dùng cho agent thật. Nếu không có OPENAI_API_KEY -> tự fallback sang mock.
 LLM_MODEL = os.getenv("HITL_LLM_MODEL", "gpt-4o-mini")
@@ -47,14 +47,14 @@ LLM_MODEL = os.getenv("HITL_LLM_MODEL", "gpt-4o-mini")
 
 class GraphState(TypedDict, total=False):
     # 5 field bắt buộc theo yêu cầu Lab
-    customer_id: str
+    ticket_id: str
     proposed_action: str
     confidence_score: float
     reasoning: str
     human_decision: Optional[str]
 
     # Field hỗ trợ cho execution / audit / chức năng Edit
-    customer_data: Dict[str, Any]
+    ticket_data: Dict[str, Any]
     use_llm: bool  # True -> gọi OpenAI thật; False -> mock agent deterministic
     agent_source: str  # "llm:<model>" hoặc "mock"
     action_amount: Optional[float]
@@ -68,49 +68,45 @@ class GraphState(TypedDict, total=False):
 
 
 # ---------------------------------------------------------------------------
-# Mock customer database (thay bằng warehouse/CRM thật trong production)
+# Mock Ticket database
 # ---------------------------------------------------------------------------
 
-CUSTOMER_DB: Dict[str, Dict[str, Any]] = {
-    "CUST001": {
-        "name": "Nguyen Van A",
-        "total_operating_income": 480_000_000,  # TOI 12 tháng (VND)
-        "churn_probability": 0.81,
-        "tenure_months": 54,
-        "current_credit_limit": 200_000_000,
-        "income_verified": True,
-        "data_age_days": 12,
+TICKET_DB: Dict[str, Dict[str, Any]] = {
+    "TICK001": {
+        "customer_name": "Nguyen Van A",
+        "order_value": 1_500_000,
+        "refund_reason": "Sản phẩm bị lỗi kỹ thuật, bật không lên nguồn.",
+        "fraud_score": 0.1,
+        "has_video_proof": True,
+        "customer_tier": "VIP",
     },
-    "CUST002": {
-        "name": "Tran Thi B",
-        "total_operating_income": 90_000_000,
-        "churn_probability": 0.52,
-        "tenure_months": 18,
-        "current_credit_limit": 50_000_000,
-        "income_verified": True,
-        "data_age_days": 20,
+    "TICK002": {
+        "customer_name": "Tran Thi B",
+        "order_value": 300_000,
+        "refund_reason": "Giao nhầm màu sản phẩm.",
+        "fraud_score": 0.05,
+        "has_video_proof": True,
+        "customer_tier": "Normal",
     },
-    "CUST003": {
-        "name": "Le Van C",
-        "total_operating_income": 75_000_000,
-        "churn_probability": 0.46,
-        "tenure_months": 9,
-        "current_credit_limit": 40_000_000,
-        "income_verified": False,  # -> confidence bị phạt, rơi xuống dưới threshold
-        "data_age_days": 15,
+    "TICK003": {
+        "customer_name": "Le Van C",
+        "order_value": 800_000,
+        "refund_reason": "Hàng giả, hàng nhái.",
+        "fraud_score": 0.4,
+        "has_video_proof": False, # -> confidence bị phạt
+        "customer_tier": "Normal",
     },
-    "CUST004": {
-        "name": "Pham Thi D",
-        "total_operating_income": 40_000_000,
-        "churn_probability": 0.88,
-        "tenure_months": 30,
-        "current_credit_limit": 30_000_000,
-        "income_verified": False,  # thu nhập chưa xác minh nhưng agent vẫn rất "tự tin"
-        "data_age_days": 120,
+    "TICK004": {
+        "customer_name": "Pham Thi D",
+        "order_value": 500_000,
+        "refund_reason": "Không nhận được hàng nhưng app báo đã giao.",
+        "fraud_score": 0.9, # Rủi ro gian lận cao
+        "has_video_proof": False,
+        "customer_tier": "Normal",
     },
 }
 
-HIGH_VALUE_TOI = 100_000_000
+HIGH_VALUE_ORDER = 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -118,43 +114,32 @@ HIGH_VALUE_TOI = 100_000_000
 # ---------------------------------------------------------------------------
 
 
-def calibrate_confidence(raw_confidence: float, customer: Dict[str, Any]) -> float:
+def calibrate_confidence(raw_confidence: float, ticket: Dict[str, Any]) -> float:
     """Hiệu chỉnh confidence tự báo của agent bằng chất lượng dữ liệu đầu vào.
-
-    LLM tự chấm confidence thường over-confident (xem Reflection Q3), nên trước khi
-    routing ta trừ điểm dựa trên tín hiệu khách quan: thu nhập chưa xác minh,
-    dữ liệu quá cũ, khách hàng còn mới (ít lịch sử).
     """
     confidence = raw_confidence
-    if not customer.get("income_verified", False):
+    if not ticket.get("has_video_proof", False):
         confidence -= 0.10
-    if customer.get("data_age_days", 0) > 90:
-        confidence -= 0.05
-    if customer.get("tenure_months", 0) < 6:
+    if ticket.get("customer_tier", "Normal") != "VIP":
         confidence -= 0.05
     return round(max(0.0, min(1.0, confidence)), 2)
 
 
-SYSTEM_PROMPT = """Bạn là churn-risk agent của một ngân hàng bán lẻ.
-Đọc hồ sơ khách hàng và đề xuất ĐÚNG MỘT hành động giữ chân khách:
-- "send_email": gửi email chăm sóc / ưu đãi phí (low-risk, có thể hoàn tác)
-- "increase_credit_limit": tăng hạn mức tín dụng (high-risk, ảnh hưởng tài chính)
-- "no_action": không cần làm gì
+SYSTEM_PROMPT = """Bạn là nhân viên AI xét duyệt hoàn tiền (Refund Approval) của sàn E-commerce.
+Đọc khiếu nại của khách hàng và đề xuất ĐÚNG MỘT hành động:
+- "auto_refund": Chấp nhận hoàn tiền ngay (đơn giá trị nhỏ, lý do chính đáng, có video).
+- "reject_refund": Từ chối hoàn tiền ngay (dấu hiệu gian lận rõ ràng, lý do phi lý).
+- "manual_review": Chuyển cho nhân viên CSKH duyệt (đơn giá trị lớn, hoặc rủi ro cao).
 
 Quy tắc:
-- confidence_score trong [0.0, 1.0], phản ánh mức chắc chắn THỰC SỰ. Nếu thu nhập chưa
-  được xác minh hoặc dữ liệu đã cũ thì phải hạ điểm xuống, đừng tự tin quá mức.
-- Chỉ điền action_amount khi đề xuất increase_credit_limit (đơn vị VND).
-- reasoning viết bằng tiếng Việt, ngắn gọn, nêu rõ căn cứ từ số liệu.
-- Bạn KHÔNG có quyền phê duyệt. Đề xuất của bạn sẽ đi qua policy engine và có thể bị
-  bắt buộc chuyển cho con người duyệt, bất kể bạn tự tin đến đâu."""
+- confidence_score trong [0.0, 1.0]. Đừng tự tin quá mức nếu thiếu video bằng chứng.
+- Nếu chọn auto_refund hoặc manual_review, hãy đề xuất action_amount (số tiền hoàn, tối đa bằng giá trị đơn).
+- reasoning viết bằng tiếng Việt, ngắn gọn, nêu rõ căn cứ.
+- Bạn KHÔNG có quyền quyết định cuối cùng cho các đơn hàng lớn hoặc gian lận cao."""
 
 
-def _llm_propose(customer_id: str, customer: Dict[str, Any]) -> Optional[AgentProposal]:
-    """Gọi LLM thật với structured output. Trả None nếu không có key hoặc lỗi mạng.
-
-    Không bao giờ để lỗi LLM làm sập workflow - luôn fallback sang mock agent.
-    """
+def _llm_propose(ticket_id: str, ticket: Dict[str, Any]) -> Optional[AgentProposal]:
+    """Gọi LLM thật với structured output. Trả None nếu không có key hoặc lỗi mạng."""
     if not os.getenv("OPENAI_API_KEY"):
         return None
     try:
@@ -162,57 +147,46 @@ def _llm_propose(customer_id: str, customer: Dict[str, Any]) -> Optional[AgentPr
 
         llm = ChatOpenAI(model=LLM_MODEL, temperature=0).with_structured_output(AgentProposal)
         profile = (
-            f"customer_id: {customer_id}\n"
-            f"Tổng thu nhập hoạt động 12 tháng (TOI): {customer['total_operating_income']:,.0f} VND\n"
-            f"Xác suất rời bỏ (churn probability): {customer['churn_probability']:.2f}\n"
-            f"Thời gian gắn bó: {customer['tenure_months']} tháng\n"
-            f"Hạn mức tín dụng hiện tại: {customer['current_credit_limit']:,.0f} VND\n"
-            f"Thu nhập đã được xác minh: {'có' if customer['income_verified'] else 'CHƯA'}\n"
-            f"Dữ liệu cập nhật cách đây: {customer['data_age_days']} ngày"
+            f"ticket_id: {ticket_id}\n"
+            f"Giá trị đơn hàng: {ticket['order_value']:,.0f} VND\n"
+            f"Lý do hoàn tiền: {ticket['refund_reason']}\n"
+            f"Điểm gian lận (Fraud score): {ticket['fraud_score']:.2f}\n"
+            f"Có video bóc hàng: {'Có' if ticket['has_video_proof'] else 'Không'}\n"
+            f"Hạng khách hàng: {ticket['customer_tier']}"
         )
         return llm.invoke(
-            [("system", SYSTEM_PROMPT), ("human", f"Hồ sơ khách hàng:\n{profile}")]
+            [("system", SYSTEM_PROMPT), ("human", f"Thông tin khiếu nại:\n{profile}")]
         )
-    except Exception as exc:  # noqa: BLE001 - mọi lỗi LLM đều fallback về mock
+    except Exception as exc:  # noqa: BLE001
         print(f"[agent] LLM lỗi ({exc.__class__.__name__}: {exc}) -> dùng mock agent")
         return None
 
 
-def _mock_propose(customer: Dict[str, Any]) -> AgentProposal:
+def _mock_propose(ticket: Dict[str, Any]) -> AgentProposal:
     """Mock agent rule-based: deterministic, chạy offline, không cần API key."""
-    churn = customer["churn_probability"]
-    toi = customer["total_operating_income"]
-
-    if churn >= 0.70 and toi >= HIGH_VALUE_TOI:
-        proposed_action = "increase_credit_limit"
-        action_amount = float(round(toi * 0.10, -6))  # 480tr TOI -> +48tr
-        raw_confidence = 0.96
-        reasoning = (
-            f"Churn probability {churn:.2f} rất cao trên khách hàng high-value "
-            f"(TOI {toi:,.0f} VND, tenure {customer['tenure_months']} tháng). "
-            f"Đề xuất tăng hạn mức thêm {action_amount:,.0f} VND để giữ chân khách."
-        )
-    elif churn >= 0.70:
-        proposed_action = "increase_credit_limit"
-        action_amount = float(round(toi * 0.10, -6))
+    order_value = ticket["order_value"]
+    fraud_score = ticket["fraud_score"]
+    
+    if fraud_score >= 0.8:
+        proposed_action = "reject_refund" # fraud cao => tự tin reject
+        action_amount = None
         raw_confidence = 0.95
-        reasoning = (
-            f"Churn probability {churn:.2f} cao nhưng TOI chỉ {toi:,.0f} VND. "
-            "Agent vẫn đề xuất tăng hạn mức - action high-risk, bắt buộc người duyệt."
-        )
-    elif churn >= 0.40:
-        proposed_action = "send_email"
-        action_amount = None
+        reasoning = f"Điểm gian lận rất cao ({fraud_score:.2f}). Đề xuất từ chối hoàn tiền."
+    elif order_value >= HIGH_VALUE_ORDER:
+        proposed_action = "manual_review"
+        action_amount = float(order_value)
+        raw_confidence = 0.96
+        reasoning = f"Đơn hàng giá trị cao ({order_value:,.0f} VND). Cần nhân viên kiểm tra kỹ và duyệt tay."
+    elif ticket["has_video_proof"]:
+        proposed_action = "auto_refund"
+        action_amount = float(order_value)
         raw_confidence = 0.92
-        reasoning = (
-            f"Churn probability {churn:.2f} ở mức trung bình, chưa cần hành động "
-            "tài chính rủi ro. Đề xuất gửi email retention kèm ưu đãi phí."
-        )
+        reasoning = "Lý do hợp lệ, có video bóc hàng rõ ràng. Đề xuất hoàn tiền tự động."
     else:
-        proposed_action = "send_email"
-        action_amount = None
-        raw_confidence = 0.90
-        reasoning = f"Churn probability {churn:.2f} thấp. Chỉ cần email chăm sóc định kỳ."
+        proposed_action = "auto_refund"
+        action_amount = float(order_value * 0.5) # ko video -> đề xuất hoàn 50%
+        raw_confidence = 0.80 # Tự tin thấp để rơi vào escalation
+        reasoning = "Không có video bóc hàng, chỉ đề xuất bồi thường 50% giá trị. Cần người duyệt quyết định."
 
     return AgentProposal(
         proposed_action=proposed_action,
@@ -223,32 +197,28 @@ def _mock_propose(customer: Dict[str, Any]) -> AgentProposal:
 
 
 def evaluate_customer(state: GraphState) -> Dict[str, Any]:
-    """Agent node: đọc TOI + churn probability, đề xuất action kèm confidence.
-
-    Ưu tiên LLM thật (khi có OPENAI_API_KEY trong .env), tự fallback sang mock agent
-    rule-based để Lab vẫn chạy được offline và test deterministic.
-    """
-    customer_id = state["customer_id"]
-    customer = CUSTOMER_DB.get(customer_id, CUSTOMER_DB["CUST002"])
+    """Agent node: đọc dữ liệu ticket, đề xuất action kèm confidence."""
+    ticket_id = state["ticket_id"]
+    ticket = TICKET_DB.get(ticket_id, TICKET_DB["TICK002"])
 
     use_llm = state.get("use_llm", os.getenv("HITL_USE_LLM") == "1")
-    proposal = _llm_propose(customer_id, customer) if use_llm else None
+    proposal = _llm_propose(ticket_id, ticket) if use_llm else None
     agent_source = f"llm:{LLM_MODEL}" if proposal else "mock"
     if proposal is None:
-        proposal = _mock_propose(customer)
+        proposal = _mock_propose(ticket)
 
     raw_confidence = proposal.confidence_score
     reasoning = proposal.reasoning
 
-    confidence_score = calibrate_confidence(raw_confidence, customer)
+    confidence_score = calibrate_confidence(raw_confidence, ticket)
     if confidence_score != raw_confidence:
         reasoning += (
             f" [Calibration: raw {raw_confidence:.2f} -> {confidence_score:.2f} "
-            "do thu nhập chưa xác minh / dữ liệu cũ / khách hàng mới.]"
+            "do không có video bằng chứng hoặc không phải VIP.]"
         )
 
     return {
-        "customer_data": customer,
+        "ticket_data": ticket,
         "agent_source": agent_source,
         "proposed_action": proposal.proposed_action,
         "action_amount": proposal.action_amount,
@@ -303,7 +273,7 @@ def _log(
         confidence=state.get("confidence_score", 0.0),
         reviewer_id=reviewer_id,
         decision=decision,
-        customer_id=state.get("customer_id"),
+        ticket_id=state.get("ticket_id"),
         agent_source=state.get("agent_source"),
         reasoning=state.get("reasoning"),
         original_action=state.get("original_action"),
@@ -318,17 +288,13 @@ def _log(
 def execute_low_risk_action(state: GraphState) -> Dict[str, Any]:
     """Auto-execute: không cần con người, nhưng vẫn phải ghi audit."""
     action = state["proposed_action"]
-    result = f"AUTO-EXECUTED: {action} cho khách hàng {state['customer_id']}."
+    result = f"AUTO-EXECUTED: {action} cho khiếu nại {state.get('ticket_id')}."
     _log(state, reviewer_id="system-auto", decision="auto_execute", executed=True, route="low_risk")
     return {"executed": True, "execution_result": result, "route": "low_risk"}
 
 
 def execute_high_risk_action(state: GraphState) -> Dict[str, Any]:
-    """Chỉ chạy SAU khi graph được resume, tức là đã có human_decision.
-
-    interrupt_before=["execute_high_risk_action"] đảm bảo node này không bao giờ chạy
-    trước khi con người xem xét.
-    """
+    """Chỉ chạy SAU khi graph được resume, tức là đã có human_decision."""
     decision = (state.get("human_decision") or "").strip().lower()
     reviewer_id = state.get("reviewer_id") or "unknown_operator"
     action = state.get("proposed_action", "")
@@ -336,24 +302,24 @@ def execute_high_risk_action(state: GraphState) -> Dict[str, Any]:
     amount_txt = f" ({amount:,.0f} VND)" if amount else ""
     original_amount = state.get("original_amount")
     original_txt = f" {original_amount:,.0f} VND" if original_amount else ""
+    ticket_id = state.get("ticket_id")
 
     if decision == "approve":
         executed = True
-        result = f"APPROVED & EXECUTED: {action}{amount_txt} cho {state['customer_id']}."
+        result = f"APPROVED & EXECUTED: {action}{amount_txt} cho {ticket_id}."
     elif decision == "edit":
         executed = True
         result = (
-            f"EDITED & EXECUTED: {action}{amount_txt} cho {state['customer_id']} "
-            f"(agent đề xuất ban đầu: {state.get('original_action')}{original_txt})."
+            f"EDITED & EXECUTED: {action}{amount_txt} cho {ticket_id} "
+            f"(đề xuất gốc: {state.get('original_action')}{original_txt})."
         )
     elif decision == "reject":
         executed = False
-        result = f"REJECTED: không thực hiện {action} cho {state['customer_id']}."
+        result = f"REJECTED: không thực hiện {action} cho {ticket_id}."
     else:
-        # Fail-safe: thiếu quyết định của con người thì tuyệt đối không thực thi.
         decision = "no_decision"
         executed = False
-        result = "ABORTED: không có human decision, hành động high-risk bị hủy."
+        result = "ABORTED: không có human decision, hành động bị hủy."
 
     _log(state, reviewer_id=reviewer_id, decision=decision, executed=executed, route="high_risk")
     return {"executed": executed, "execution_result": result, "route": "high_risk"}
@@ -411,11 +377,11 @@ def get_snapshot(graph, config: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def start_evaluation(
-    graph, customer_id: str, thread_id: str, use_llm: bool = False
+    graph, ticket_id: str, thread_id: str, use_llm: bool = False
 ) -> Dict[str, Any]:
     """Chạy graph tới khi hoàn tất (low-risk) hoặc dừng ở interrupt (high-risk)."""
     config = make_config(thread_id)
-    graph.invoke({"customer_id": customer_id, "use_llm": use_llm}, config)
+    graph.invoke({"ticket_id": ticket_id, "use_llm": use_llm}, config)
     return get_snapshot(graph, config)
 
 

@@ -13,7 +13,7 @@ import streamlit as st
 
 from graph import (
     CONFIDENCE_THRESHOLD,
-    CUSTOMER_DB,
+    TICKET_DB,
     HARD_RULE_ACTIONS,
     LOW_RISK_ACTIONS,
     build_graph,
@@ -24,7 +24,7 @@ from graph import (
 )
 from models import AUDIT_LOG_PATH, load_audit_log
 
-st.set_page_config(page_title="HITL Churn Risk Console", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="HITL Refund Approval Console", page_icon="🛍️", layout="wide")
 
 
 @st.cache_resource
@@ -46,18 +46,18 @@ with st.sidebar:
     st.header("⚙️ Cấu hình")
     reviewer_id = st.text_input("Reviewer ID", value="operator_01")
 
-    customer_id = st.selectbox(
-        "Khách hàng",
-        list(CUSTOMER_DB),
-        format_func=lambda cid: f"{cid} - {CUSTOMER_DB[cid]['name']}",
+    ticket_id = st.selectbox(
+        "Mã phiếu khiếu nại (Ticket)",
+        list(TICKET_DB),
+        format_func=lambda tid: f"{tid} - {TICKET_DB[tid]['customer_name']}",
     )
 
-    cust = CUSTOMER_DB[customer_id]
+    ticket = TICKET_DB[ticket_id]
     st.caption(
-        f"TOI: {cust['total_operating_income']:,.0f} VND\n\n"
-        f"Churn probability: {cust['churn_probability']:.2f}\n\n"
-        f"Hạn mức hiện tại: {cust['current_credit_limit']:,.0f} VND\n\n"
-        f"Thu nhập đã xác minh: {'có' if cust['income_verified'] else 'CHƯA'}"
+        f"Giá trị đơn: {ticket['order_value']:,.0f} VND\n\n"
+        f"Lý do: {ticket['refund_reason']}\n\n"
+        f"Fraud Score: {ticket['fraud_score']:.2f}\n\n"
+        f"Có video bóc hàng: {'Có' if ticket['has_video_proof'] else 'KHÔNG'}"
     )
 
     has_key = bool(os.getenv("OPENAI_API_KEY"))
@@ -71,8 +71,8 @@ with st.sidebar:
     )
 
     if st.button("▶️ Chạy agent đánh giá", type="primary", use_container_width=True):
-        st.session_state.thread_id = f"{customer_id}-{uuid.uuid4().hex[:8]}"
-        start_evaluation(graph, customer_id, st.session_state.thread_id, use_llm=use_llm)
+        st.session_state.thread_id = f"{ticket_id}-{uuid.uuid4().hex[:8]}"
+        start_evaluation(graph, ticket_id, st.session_state.thread_id, use_llm=use_llm)
         st.rerun()
 
     st.divider()
@@ -86,14 +86,14 @@ with st.sidebar:
 """
     )
 
-st.title("🛡️ Human-in-the-Loop · Churn Risk Console")
+st.title("🛍️ Human-in-the-Loop · Refund Approval Console")
 
 # ---------------------------------------------------------------------------
 # Lấy pending state từ checkpoint
 # ---------------------------------------------------------------------------
 thread_id = st.session_state.get("thread_id")
 if not thread_id:
-    st.info("Chọn một khách hàng ở sidebar rồi bấm **Chạy agent đánh giá** để bắt đầu.")
+    st.info("Chọn một ticket ở sidebar rồi bấm **Chạy agent đánh giá** để bắt đầu.")
     st.stop()
 
 config = make_config(thread_id)
@@ -114,7 +114,7 @@ amount = values.get("action_amount")
 
 st.subheader("🤖 Đề xuất của agent")
 c1, c2, c3, c4 = st.columns(4)
-c1.metric("Customer ID", values.get("customer_id", "-"))
+c1.metric("Ticket ID", values.get("ticket_id", "-"))
 c2.metric("Proposed Action", action)
 c3.metric(
     "Confidence",
@@ -209,7 +209,7 @@ else:
     df = pd.DataFrame(entries)[
         [
             "timestamp",
-            "customer_id",
+            "ticket_id",
             "agent_source",
             "action",
             "confidence",

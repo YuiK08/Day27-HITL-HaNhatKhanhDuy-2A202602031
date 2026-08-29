@@ -1,1 +1,66 @@
-[]
+[
+  {
+    "timestamp": "2026-08-29T17:32:38",
+    "agent_id": "refund-approval-agent",
+    "action": "manual_review",
+    "confidence": 0.96,
+    "reviewer_id": "operator_01",
+    "decision": "approve",
+    "ticket_id": "TICK001",
+    "agent_source": "mock",
+    "reasoning": "Đơn hàng giá trị cao (1,500,000 VND). Cần nhân viên kiểm tra kỹ và duyệt tay.",
+    "original_action": "manual_review",
+    "action_amount": 1500000.0,
+    "original_amount": 1500000.0,
+    "route": "high_risk",
+    "executed": true
+  },
+  {
+    "timestamp": "2026-08-29T17:34:52",
+    "agent_id": "refund-approval-agent",
+    "action": "auto_refund",
+    "confidence": 0.87,
+    "reviewer_id": "system-auto",
+    "decision": "auto_execute",
+    "ticket_id": "TICK002",
+    "agent_source": "mock",
+    "reasoning": "Lý do hợp lệ, có video bóc hàng rõ ràng. Đề xuất hoàn tiền tự động. [Calibration: raw 0.92 -> 0.87 do không có video bằng chứng hoặc không phải VIP.]",
+    "original_action": "auto_refund",
+    "action_amount": 300000.0,
+    "original_amount": 300000.0,
+    "route": "low_risk",
+    "executed": true
+  },
+  {
+    "timestamp": "2026-08-29T17:35:13",
+    "agent_id": "refund-approval-agent",
+    "action": "auto_refund",
+    "confidence": 0.65,
+    "reviewer_id": "operator_01",
+    "decision": "reject",
+    "ticket_id": "TICK003",
+    "agent_source": "mock",
+    "reasoning": "Không có video bóc hàng, chỉ đề xuất bồi thường 50% giá trị. Cần người duyệt quyết định. [Calibration: raw 0.80 -> 0.65 do không có video bằng chứng hoặc không phải VIP.]",
+    "original_action": "auto_refund",
+    "action_amount": 400000.0,
+    "original_amount": 400000.0,
+    "route": "high_risk",
+    "executed": false
+  },
+  {
+    "timestamp": "2026-08-29T17:36:10",
+    "agent_id": "refund-approval-agent",
+    "action": "auto_refund",
+    "confidence": 0.9,
+    "reviewer_id": "system-auto",
+    "decision": "auto_execute",
+    "ticket_id": "TICK001",
+    "agent_source": "llm:gpt-4o-mini",
+    "reasoning": "Khách hàng có video bóc hàng và lý do hoàn tiền hợp lý, sản phẩm bị lỗi kỹ thuật. Giá trị đơn hàng không quá lớn và khách hàng là VIP.",
+    "original_action": "auto_refund",
+    "action_amount": 1500000.0,
+    "original_amount": 1500000.0,
+    "route": "low_risk",
+    "executed": true
+  }
+]

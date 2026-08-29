@@ -23,11 +23,11 @@ class AgentProposal(BaseModel):
     hay một action nằm ngoài danh sách cho phép.
     """
 
-    proposed_action: Literal["send_email", "increase_credit_limit", "no_action"]
+    proposed_action: Literal["auto_refund", "reject_refund", "manual_review"]
     confidence_score: float = Field(ge=0.0, le=1.0)
     reasoning: str
     action_amount: Optional[float] = Field(
-        default=None, description="Số tiền tăng hạn mức (VND), chỉ dùng cho increase_credit_limit"
+        default=None, description="Số tiền hoàn (VND), dùng cho auto_refund hoặc manual_review"
     )
 
 
@@ -43,7 +43,7 @@ class AuditEntry(BaseModel):
     decision: str
 
     # Field mở rộng (optional) giúp audit trail truy vết được đầy đủ ngữ cảnh
-    customer_id: Optional[str] = None
+    ticket_id: Optional[str] = None
     agent_source: Optional[str] = None  # "llm:<model>" hoặc "mock"
     reasoning: Optional[str] = None
     original_action: Optional[str] = None

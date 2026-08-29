@@ -1,14 +1,16 @@
 # Day 27 — Hệ thống Agent Human-in-the-Loop (HITL)
 
-LangGraph workflow đánh giá **churn risk** của khách hàng ngân hàng: agent đề xuất hành động
+**Thực hiện bởi: Hà Nhật Khánh Duy (MSV: 2A202602031)**
+
+LangGraph workflow đánh giá **xét duyệt hoàn tiền (Refund Approval)** của sàn E-commerce: agent đề xuất hành động
 kèm confidence score, policy quyết định route, graph **tạm dừng trước mọi hành động high-risk**
 để con người Approve / Reject / Edit qua Streamlit, và mọi quyết định được ghi vào audit trail.
 
 ```
-Customer Data
+Ticket Data
       |
       v
-evaluate_customer  --> proposed_action + confidence_score + reasoning
+evaluate_ticket    --> proposed_action + confidence_score + reasoning
       |
       v
 route_action  (HARD RULE xét trước, rồi mới tới confidence)
@@ -100,7 +102,7 @@ Kết quả hiện tại: **PASSED: 35 · FAILED: 0** (audit của test ghi riê
 
 | File | Nội dung |
 |---|---|
-| `graph.py` | `GraphState`, `evaluate_customer` (LLM + mock), `route_action`, `execute_low_risk_action`, `execute_high_risk_action`, `MemorySaver`, `interrupt_before`, mock customer DB |
+| `graph.py` | `GraphState`, `evaluate_customer` (LLM + mock), `route_action`, `execute_low_risk_action`, `execute_high_risk_action`, `MemorySaver`, `interrupt_before`, mock ticket DB |
 | `models.py` | `AuditEntry` + `AgentProposal` (Pydantic) + đọc/ghi audit trail append-only |
 | `.env.example` | Mẫu biến môi trường (không chứa key thật) |
 | `app.py` | Streamlit approval interface (Approve / Reject / Edit) |
@@ -111,12 +113,12 @@ Kết quả hiện tại: **PASSED: 35 · FAILED: 0** (audit của test ghi riê
 
 ```python
 class GraphState(TypedDict, total=False):
-    customer_id: str
+    ticket_id: str
     proposed_action: str
     confidence_score: float
     reasoning: str
     human_decision: Optional[str]
-    # + field hỗ trợ: customer_data, action_amount, original_action,
+    # + field hỗ trợ: ticket_data, action_amount, original_action,
     #   original_amount, raw_confidence, reviewer_id, route, executed, execution_result
 ```
 
@@ -130,7 +132,7 @@ class AuditEntry(BaseModel):
     confidence: float
     reviewer_id: str
     decision: str
-    # + optional: customer_id, reasoning, original_action, action_amount,
+    # + optional: ticket_id, reasoning, original_action, action_amount,
     #   original_amount, route, executed
 ```
 
@@ -138,8 +140,8 @@ class AuditEntry(BaseModel):
 
 ```python
 CONFIDENCE_THRESHOLD = 0.85
-HARD_RULE_ACTIONS    = {"increase_credit_limit", "waive_fee", "close_account"}
-LOW_RISK_ACTIONS     = {"send_email", "no_action"}
+HARD_RULE_ACTIONS    = {"manual_review"}
+LOW_RISK_ACTIONS     = {"auto_refund", "reject_refund"}
 ```
 
 `route_action(state)` xét theo đúng thứ tự sau — **hard rule luôn được kiểm tra TRƯỚC

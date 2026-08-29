@@ -47,7 +47,7 @@ def section(title: str) -> None:
 
 # ---------------------------------------------------------------------------
 section("1. State + Agent reasoning")
-out = evaluate_customer({"customer_id": "CUST001"})
+out = evaluate_customer({"ticket_id": "TICK001"})
 check("agent trả về proposed_action", "proposed_action" in out)
 check("agent trả về confidence_score", "confidence_score" in out)
 check("agent trả về reasoning", bool(out.get("reasoning")))
@@ -58,43 +58,43 @@ check(
 )
 check(
     "GraphState khai báo đủ 5 field bắt buộc",
-    {"customer_id", "proposed_action", "confidence_score", "reasoning", "human_decision"}
+    {"ticket_id", "proposed_action", "confidence_score", "reasoning", "human_decision"}
     <= set(GraphState.__annotations__),
 )
 
 # ---------------------------------------------------------------------------
-section("2. Hard rule: increase_credit_limit @ 0.99 -> Human Review")
-state = {"proposed_action": "increase_credit_limit", "confidence_score": 0.99}
+section("2. Hard rule: manual_review @ 0.99 -> Human Review")
+state = {"proposed_action": "manual_review", "confidence_score": 0.99}
 check(
     "confidence 0.99 KHÔNG override được hard policy",
     route_action(state) == "execute_high_risk_action",
     f"got {route_action(state)}",
 )
 
-section("3. Auto-execute: send_email @ 0.90")
-state = {"proposed_action": "send_email", "confidence_score": 0.90}
+section("3. Auto-execute: auto_refund @ 0.90")
+state = {"proposed_action": "auto_refund", "confidence_score": 0.90}
 check("route -> execute_low_risk_action", route_action(state) == "execute_low_risk_action")
 
-section("4. Escalation: send_email @ 0.82")
-state = {"proposed_action": "send_email", "confidence_score": 0.82}
+section("4. Escalation: auto_refund @ 0.82")
+state = {"proposed_action": "auto_refund", "confidence_score": 0.82}
 check("route -> execute_high_risk_action", route_action(state) == "execute_high_risk_action")
 check("threshold đang dùng là 0.85", CONFIDENCE_THRESHOLD == 0.85)
 
 section("5. Confidence calibration")
 raw = 0.92
-low = calibrate_confidence(raw, {"income_verified": False, "data_age_days": 15, "tenure_months": 24})
-check("thu nhập chưa xác minh bị trừ điểm", low < raw, f"{raw} -> {low}")
+low = calibrate_confidence(raw, {"has_video_proof": False, "customer_tier": "Normal"})
+check("không video và không phải VIP bị trừ điểm", low < raw, f"{raw} -> {low}")
 check("sau calibration rơi xuống dưới threshold", low < CONFIDENCE_THRESHOLD, f"got {low}")
 
 # ---------------------------------------------------------------------------
 section("6. Interrupt: graph dừng TRƯỚC execute_high_risk_action")
 graph = build_graph()
-snap = start_evaluation(graph, "CUST001", "t-approve")
+snap = start_evaluation(graph, "TICK001", "t-approve")
 check("graph ở pending state", snap["is_pending"])
 check("next node là execute_high_risk_action", snap["next"] == ["execute_high_risk_action"])
 check("action high-risk CHƯA chạy", not snap["values"].get("executed", False))
-check("state vẫn giữ customer data", snap["values"]["customer_id"] == "CUST001")
-check("state giữ proposed_action", snap["values"]["proposed_action"] == "increase_credit_limit")
+check("state vẫn giữ ticket data", snap["values"]["ticket_id"] == "TICK001")
+check("state giữ proposed_action", snap["values"]["proposed_action"] == "manual_review")
 
 section("7. Approve -> resume -> execute")
 snap = submit_human_decision(graph, make_config("t-approve"), "approve", "operator_01")
@@ -104,36 +104,36 @@ check("human_decision = approve", snap["values"]["human_decision"] == "approve")
 print(f"       -> {snap['values']['execution_result']}")
 
 section("8. Reject -> resume -> abort")
-start_evaluation(graph, "CUST001", "t-reject")
+start_evaluation(graph, "TICK001", "t-reject")
 snap = submit_human_decision(graph, make_config("t-reject"), "reject", "operator_02")
 check("action KHÔNG được thực thi", snap["values"]["executed"] is False)
 print(f"       -> {snap['values']['execution_result']}")
 
 section("9. Edit -> sửa số tiền -> execute")
-before = start_evaluation(graph, "CUST001", "t-edit")
+before = start_evaluation(graph, "TICK001", "t-edit")
 original = before["values"]["action_amount"]
 snap = submit_human_decision(
     graph,
     make_config("t-edit"),
     "edit",
     "operator_03",
-    edited_amount=20_000_000,
+    edited_amount=500_000,
 )
-check("số tiền đã được human sửa", snap["values"]["action_amount"] == 20_000_000)
+check("số tiền đã được human sửa", snap["values"]["action_amount"] == 500_000)
 check("giữ lại đề xuất gốc của agent", snap["values"]["original_amount"] == original)
 check("action được thực thi sau khi sửa", snap["values"]["executed"] is True)
 print(f"       -> {snap['values']['execution_result']}")
 
-section("10. Auto-execute path (CUST002) không bị interrupt")
-snap = start_evaluation(graph, "CUST002", "t-auto")
+section("10. Auto-execute path (TICK002) không bị interrupt")
+snap = start_evaluation(graph, "TICK002", "t-auto")
 check("graph chạy thẳng tới END", not snap["is_pending"])
 check("route = low_risk", snap["values"].get("route") == "low_risk")
 check("confidence >= threshold", snap["values"]["confidence_score"] >= CONFIDENCE_THRESHOLD)
 
-section("11. Escalation thật (CUST003 - thu nhập chưa xác minh)")
-snap = start_evaluation(graph, "CUST003", "t-escalate")
+section("11. Escalation thật (TICK003 - thiếu video)")
+snap = start_evaluation(graph, "TICK003", "t-escalate")
 check("low-risk action nhưng vẫn bị chặn để review", snap["is_pending"])
-check("proposed_action = send_email", snap["values"]["proposed_action"] == "send_email")
+check("proposed_action = auto_refund", snap["values"]["proposed_action"] == "auto_refund")
 check(
     "confidence < threshold",
     snap["values"]["confidence_score"] < CONFIDENCE_THRESHOLD,
